@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#13161c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Cyber-shot" />
+  <title>Cyber-shot</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="./assets/icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Frameless Brushed-Metal Hardware Camera Chassis (Winamp-style designed desktop app) -->
+    <main class="camera-stage">
+      <section class="camera-chassis" id="cameraChassis">
+        <!-- Integrated Draggable Hardware Top Ridge (Brand + Mode Switch + Shutter + Window Controls) -->
+        <div class="chassis-top-bar" id="titleDragBar">
+          <div class="chassis-engraving">
+            <span class="power-dot" id="powerDot"></span>
+            <span class="engraved-brand" id="engravedBrand">CYBER-SHOT</span>
+            <span class="engraved-model" id="engravedModel">DSC-0161</span>
+            <span class="engraved-spec" id="engravedSpec">640×480 · 6.1mm F2.8 · RGGB CCD</span>
+          </div>
+
+          <div class="top-hardware-right">
+            <div class="source-tabs" role="tablist" aria-label="Camera mode">
+              <button class="source-tab" id="tabCamera" role="tab" aria-selected="false">
+                <span class="tab-icon">●</span> CAM
+              </button>
+              <button class="source-tab active" id="tabUpload" role="tab" aria-selected="true">
+                <span class="tab-icon">▣</span> PHOTO
+              </button>
+              <button class="source-tab" id="tabVideo" role="tab" aria-selected="false">
+                <span class="tab-icon">▶</span> VIDEO
+              </button>
+            </div>
+
+            <div class="status-leds" title="Camera access indicator">
+              <div class="led-item">
+                <span class="led green" id="ledAf"></span>
+                <span class="led-label">BUSY</span>
+              </div>
+            </div>
+
+            <button class="shutter-top-btn" id="shutterBtn" title="Snap Still Frame (Spacebar)">
+              <span class="shutter-cap"></span>
+              <span class="shutter-text">SNAP</span>
+            </button>
+
+            <div class="win-controls" id="winControls" hidden>
+              <button class="win-btn" id="winMinBtn" title="Minimize" aria-label="Minimize">_</button>
+              <button class="win-btn" id="winMaxBtn" title="Maximize / Restore" aria-label="Maximize">□</button>
+              <button class="win-btn close" id="winCloseBtn" title="Close Cyber-shot" aria-label="Close">×</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Camera Main Face: Left LCD Bezel + Right Tactile Control Deck -->
+        <div class="chassis-body">
+          <!-- Left: Recessed Glossy LCD Monitor -->
+          <div class="lcd-well">
+            <div class="lcd-bezel">
+              <div class="lcd-header-stamp">
+                <span>TFT COLOR LCD MONITOR 2.0"</span>
+                <span id="lcdModePill">PHOTO · 4:3</span>
+              </div>
+
+              <!-- Centered 100%-fit LCD Stage (fits 4:3, 16:9, 3:2, 1:1, 9:16 with zero overflow) -->
+              <div class="lcd-stage">
+              <!-- Viewfinder Screen -->
+              <div class="lcd-screen" id="lcdScreen">
+                <!-- Hidden raw webcam video element -->
+                <video id="cameraVideo" playsinline autoplay muted hidden></video>
+
+                <!-- Imported source video element (shown only when holding Original in Video mode) -->
+                <video id="sourceVideo" playsinline loop preload="auto" hidden></video>
+
+                <!-- Processed 2000s Live / Photo / Video Canvas -->
+                <canvas id="previewCanvas" width="640" height="480"></canvas>
+
+                <!-- Playback Image View (shown when reviewing Memory Stick photo) -->
+                <img id="playbackImage" alt="Captured photo preview" hidden />
+
+                <!-- Original comparison image (shown while holding Compare on imported photo) -->
+                <img id="compareOriginalImg" alt="Original photo comparison" hidden />
+
+                <!-- Subtle physical TFT LCD subpixel & scanline texture (hidden during Playback for 1:1 pixel inspection) -->
+                <div class="lcd-tft-grid" id="lcdTftGrid" aria-hidden="true"></div>
+
+                <!-- Empty / Prompt Overlay (shown if camera not active or waiting for upload) -->
+                <div class="lcd-overlay-prompt" id="lcdPrompt" hidden>
+                  <div class="prompt-card" id="cameraPromptBox">
+                    <div class="prompt-icon">📷</div>
+                    <p class="prompt-title" id="promptTitle">LENS COVER CLOSED</p>
+                    <p class="prompt-sub" id="promptSub">Allow webcam access to shoot live through the 2000s CCD sensor, or import any photo.</p>
+                    <div class="prompt-actions">
+                      <button class="retro-action-btn primary" id="startCamBtn">START CAMERA</button>
+                      <button class="retro-action-btn" id="switchToUploadBtn">IMPORT PHOTO</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Drag-and-drop indicator -->
+                <div class="drop-overlay" id="dropOverlay" hidden>
+                  <span>DROP PHOTO OR VIDEO TO PROCESS THROUGH CYBER-SHOT</span>
+                </div>
+
+                <!-- Video Export Progress Overlay -->
+                <div class="export-overlay" id="exportOverlay" hidden>
+                  <div class="export-card">
+                    <p class="export-title" id="exportTitle">ENCODING MP4...</p>
+                    <div class="export-bar-track">
+                      <div class="export-bar-fill" id="exportBarFill"></div>
+                    </div>
+                    <p class="export-meta" id="exportMeta">FRAME 0 / 0 · 0%</p>
+                    <button class="pb-btn danger" id="cancelExportBtn">CANCEL EXPORT</button>
+                  </div>
+                </div>
+
+                <!-- Playback Action Bar inside LCD bottom when reviewing a saved shot -->
+                <div class="playback-bar" id="playbackBar" hidden>
+                  <div class="playback-meta" id="playbackMeta">DSC00001.JPG · 800×600 · 48KB</div>
+                  <div class="playback-actions">
+                    <button class="pb-btn primary" id="pbDownloadBtn">SAVE JPG</button>
+                    <button class="pb-btn danger" id="pbDeleteBtn">DEL</button>
+                    <button class="pb-btn" id="pbBackBtn">BACK TO CAM</button>
+                  </div>
+                </div>
+              </div>
+              </div>
+
+              <!-- Live Camera Mode Sub-bar (Lens Flip + Era Audio + Auto-Detected Mic VU) -->
+              <div class="import-toolbar cam-toolbar" id="camToolbar" hidden>
+                <button class="import-btn mobile-only" id="camFlipBtn" title="Switch Rear / Front Camera">⇄ LENS</button>
+                <button class="import-btn" id="camMicBtn" title="Audio degradation profile">AUDIO: HANDYCAM AGC</button>
+                <button class="import-btn mic-device-btn" id="camMicDeviceBtn" title="Auto-detected microphone (click to switch if multiple)">
+                  <span class="mic-dot" id="camMicDot"></span>
+                  <span class="mic-vu-track"><span class="mic-vu-fill" id="camMicVuFill"></span></span>
+                  <span id="camMicLabel">MIC</span>
+                </button>
+                <span class="cam-rec-timer" id="camRecTimer" hidden>● REC 00:00.0</span>
+              </div>
+
+              <!-- Photo Mode Sub-bar -->
+              <div class="import-toolbar" id="importToolbar" hidden>
+                <input type="file" id="fileInput" accept="image/*" hidden />
+                <button class="import-btn primary" id="pickFileBtn">CHOOSE PHOTO</button>
+                <button class="import-btn" id="compareBtn" title="Hold to view original unfiltered photo" disabled>HOLD: ORIGINAL</button>
+                <span class="import-hint">drag &amp; drop or paste (Ctrl+V) any photo</span>
+              </div>
+
+              <!-- Video Mode Sub-bar (Timeline + FPS/Audio controls) -->
+              <div class="video-toolbar" id="videoToolbar" hidden>
+                <input type="file" id="videoFileInput" accept="video/*" hidden />
+                <div class="video-transport-row">
+                  <button class="import-btn primary transport-play" id="videoPlayBtn" disabled>▶</button>
+                  <input type="range" class="video-scrubber" id="videoScrubber" min="0" max="1000" value="0" disabled />
+                  <span class="video-timecode" id="videoTimecode">00:00.0 / 00:00.0</span>
+                </div>
+                <div class="video-actions-row">
+                  <button class="import-btn primary" id="pickVideoBtn">CHOOSE VIDEO</button>
+                  <button class="import-btn" id="videoFpsBtn" title="Output frame rate">FPS: 29.97</button>
+                  <button class="import-btn" id="videoAudioBtn" title="Live preview & MP4 export audio degradation profile">AUDIO: ORIG</button>
+                  <button class="import-btn" id="videoCompareBtn" title="Hold to view original unfiltered video" disabled>HOLD: ORIG</button>
+                  <span class="import-hint video-filename" id="videoFileName">MP4 / MOV / MKV / WEBM</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Brushed Metal Tactile Control Deck -->
+          <aside class="control-deck">
+            <!-- Digital Zoom Rocker (W / T) -->
+            <div class="deck-group zoom-group">
+              <div class="deck-label">
+                <span>DIGITAL ZOOM</span>
+                <span class="deck-val" id="zoomReadout">1.0×</span>
+              </div>
+              <div class="zoom-rocker">
+                <button class="rocker-btn" id="zoomOutBtn" aria-label="Zoom out wide">W</button>
+                <div class="rocker-center"></div>
+                <button class="rocker-btn" id="zoomInBtn" aria-label="Zoom in telephoto">T</button>
+              </div>
+            </div>
+
+            <!-- Era Camera Preset Dial / Buttons -->
+            <div class="deck-group">
+              <div class="deck-label">
+                <span>CAMERA MODEL</span>
+                <span class="deck-val" id="presetYearTag">2001</span>
+              </div>
+              <div class="preset-grid" id="presetGrid">
+                <!-- Populated by app.js -->
+              </div>
+              <p class="preset-tagline" id="presetTagline"></p>
+            </div>
+
+            <!-- Tactile Function Buttons (Aspect Ratio, Date, Menu, Mobile Roll) -->
+            <div class="deck-group">
+              <div class="deck-label"><span>CAMERA CONTROLS</span></div>
+              <div class="hardware-btn-grid three-col">
+                <button class="hw-btn" id="aspectBtn" title="Switch aspect ratio: 4:3, 16:9, 1920×1080, 3:2, 1:1, 9:16">
+                  <span class="hw-led active" id="aspectBtnLed"></span>
+                  <span class="hw-title">AR</span>
+                  <span class="hw-state" id="aspectBtnState">4:3</span>
+                </button>
+                <button class="hw-btn" id="dateBtn">
+                  <span class="hw-led" id="dateBtnLed"></span>
+                  <span class="hw-title">DATE</span>
+                  <span class="hw-state" id="dateBtnState">OFF</span>
+                </button>
+                <button class="hw-btn accent" id="menuToggleBtn">
+                  <span class="hw-title">⚙ MENU</span>
+                  <span class="hw-state" id="menuBtnState">TUNE</span>
+                </button>
+                <button class="hw-btn mobile-only" id="mobileRollBtn">
+                  <span class="hw-title">ROLL</span>
+                  <span class="hw-state" id="mobileRollCount">0</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Primary Bottom Action Bar (Photo + Video REC side-by-side in CAM mode) -->
+            <div class="primary-action-row" id="primaryActionRow">
+              <button class="primary-capture-btn" id="bigShutterBtn">
+                <span class="cap-dot"></span>
+                <span id="bigShutterLabel">TAKE PHOTO</span>
+              </button>
+              <button class="primary-capture-btn rec-primary-btn" id="camRecBtn" hidden>
+                <span class="rec-dot"></span>
+                <span id="camRecLabel">REC VIDEO</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+
+        <!-- Bottom Swappable Hardware Bay: Memory Stick Filmstrip OR Sensor & DSP Tuning Menu -->
+        <div class="bottom-bay" id="bottomBay">
+          <!-- Retro Blue LCD Menu (replaces bottom bay cleanly when MENU is open — zero scroll, LCD stays 100% unobstructed!) -->
+          <div class="tune-drawer" id="tuneDrawer" hidden>
+            <div class="tune-header">
+              <div class="tune-title-wrap">
+                <span class="menu-chip">MENU</span>
+                <h2>SENSOR &amp; DSP TUNING</h2>
+              </div>
+              <div class="tune-actions">
+                <button class="reset-preset-btn" id="resetPresetBtn">RESET</button>
+                <button class="reset-preset-btn done" id="closeMenuBtn">DONE</button>
+              </div>
+            </div>
+
+            <div class="slider-grid">
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>Resolution</span>
+                  <span class="slider-val" id="valWidth">640×480</span>
+                </div>
+                <input type="range" id="slWidth" min="320" max="1920" step="16" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>Bayer Aliasing</span>
+                  <span class="slider-val" id="valBayer">78%</span>
+                </div>
+                <input type="range" id="slBayer" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>480i Interlace</span>
+                  <span class="slider-val" id="valInterlace">0%</span>
+                </div>
+                <input type="range" id="slInterlace" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>NTSC Chroma Bleed</span>
+                  <span class="slider-val" id="valChroma">12%</span>
+                </div>
+                <input type="range" id="slChroma" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>Fluorescent CRI</span>
+                  <span class="slider-val" id="valCri">74%</span>
+                </div>
+                <input type="range" id="slCri" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>Y-Edge Peaking</span>
+                  <span class="slider-val" id="valPeaking">62%</span>
+                </div>
+                <input type="range" id="slPeaking" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>CCD Smear &amp; Clip</span>
+                  <span class="slider-val" id="valSmear">36%</span>
+                </div>
+                <input type="range" id="slSmear" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>Lens Barrel Bow</span>
+                  <span class="slider-val" id="valBarrel">28%</span>
+                </div>
+                <input type="range" id="slBarrel" min="0" max="100" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>JPEG 4:2:0 Crunch</span>
+                  <span class="slider-val" id="valJpeg">38%</span>
+                </div>
+                <input type="range" id="slJpeg" min="8" max="86" step="2" />
+              </label>
+
+              <label class="slider-item">
+                <div class="slider-top">
+                  <span>Audio Crunch</span>
+                  <span class="slider-val" id="valAudioCrunch">50%</span>
+                </div>
+                <input type="range" id="slAudioCrunch" min="0" max="100" step="2" value="50" />
+              </label>
+            </div>
+          </div>
+
+          <!-- Integrated Horizontal Memory Stick Filmstrip -->
+          <section class="memory-tray" id="memoryTray">
+            <div class="memory-header">
+              <div class="memory-title">
+                <span class="ms-badge">MEMORY STICK · 16MB</span>
+                <span class="memory-count" id="memoryCount">0 PHOTOS SAVED</span>
+              </div>
+              <div class="memory-actions">
+                <button class="tray-btn export" id="exportAllBtn" hidden>EXPORT ALL</button>
+                <button class="tray-btn" id="clearGalleryBtn" hidden>FORMAT CARD</button>
+                <button class="reset-preset-btn done mobile-only" id="closeRollBtn">DONE</button>
+              </div>
+            </div>
+            <div class="memory-strip" id="memoryStrip">
+              <div class="memory-empty" id="memoryEmpty">
+                Snap a still or import an image — saved 4:2:0 JPEGs appear here as a horizontal roll.
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>

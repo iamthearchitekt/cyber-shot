@@ -1,0 +1,25 @@
+{
+  "name": "Cyber-shot — Early-2000s CCD Camera",
+  "short_name": "Cyber-shot",
+  "description": "Authentic early-2000s CCD, RGGB Bayer, NightShot, 16mm & NTSC YIQ photo and video camera.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#13161c",
+  "theme_color": "#13161c",
+  "icons": [
+    {
+      "src": "./assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

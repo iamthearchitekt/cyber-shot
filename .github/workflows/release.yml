@@ -1,0 +1,75 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build branded Windows NSIS installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win nsis --publish never
+
+      - name: Package friend distribution ZIP
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+          $stage = "dist/release-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist/Cyber-shot-Setup-$ver.exe" "$stage/"
+          Copy-Item "build/README-FOR-FRIENDS.txt" "$stage/README.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Cyber-shot-$ver-Windows-Installer.zip" -Force
+          Get-ChildItem "dist" | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+          $tag = "${{ github.ref_name }}"
+          $notes = @'
+          ## Cyber-shot __TAG__ — Early-2000s & Backrooms CCD / NTSC Camera
+
+          ### Downloads (Windows 10 / 11, 64-bit)
+          - **Cyber-shot-Setup-__VER__.exe** — Branded standalone Windows Install Wizard (bundles `ffmpeg`, creates Desktop & Start Menu shortcuts — zero setup needed).
+          - **Cyber-shot-__VER__-Windows-Installer.zip** — Ready-to-share ZIP containing the installer wizard + quick-start guide for friends.
+
+          *(Note: Because this is an unsigned indie build, click **More info → Run anyway** if Windows SmartScreen prompts.)*
+
+          ### Highlights
+          - **9 Researched Camera & Film Profiles**: `DSC00161 '02`, `MINIDV '99`, `VHS / HI8 '96`, `MAVICA '00`, `CCTV '01`, `B&W NIGHT '01`, `NIGHTSHOT '00`, `CP-16R 16MM`, and `RCA HI8 '99`.
+          - **Authentic Signal Pipeline**: RGGB Bayer spatial aliasing, linear-light V-CCD vertical smear, T8/T12 fluorescent CRI matrix, 480i temporal motion combing, NTSC YIQ chroma bleed, 16mm silver-halide grain, and real 4:2:0 JPEG quantization.
+          - **CAM, PHOTO & VIDEO Modes**: Live webcam photo + MP4 recording with auto-detected mic VU meter, still photo processing, and frame-accurate video export.
+          - **5 Era Audio Profiles + Audio Crunch Slider**: `ORIG`, `DIGICAM '02` (11kHz 8-bit), `HANDYCAM AGC`, `HI8 TAPE '99`, and `MUTE`.
+          - **Frameless Winamp-Style Single-Window UI**: Zero scrollbars, `VCR OSD Mono` lower-third timestamps, and 6 aspect ratios (`4:3`, `16:9`, `1920×1080`, `3:2`, `1:1`, `9:16`).
+          '@
+          $notes = $notes.Replace('__TAG__', $tag).Replace('__VER__', $ver)
+          $notesFile = "dist/release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          gh release create $tag `
+            "dist/Cyber-shot-Setup-$ver.exe" `
+            "dist/Cyber-shot-$ver-Windows-Installer.zip" `
+            --title "Cyber-shot $tag (Windows)" `
+            --notes-file $notesFile
