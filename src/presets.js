@@ -68,7 +68,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 640,               // 4:3 square-pixel equivalent of 720x480 NTSC
       bayerAliasing: 0.42,
-      interlace: 0.72,          // Authentic 240-line field aliasing + subtle inter-field comb
+      interlace: 0.32,          // Authentic 240-line field aliasing + subtle inter-field comb
       ntscChromaBleed: 0.56,    // Sharp 4:1:1 horizontal chroma stepping
       chroma411: true,
       crossColor: 0.12,
@@ -103,7 +103,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 560,               // Narrower analog luma resolution (~250-330 TVL effective)
       bayerAliasing: 0.25,
-      interlace: 0.84,          // Strong 240-line field aliasing
+      interlace: 0.38,          // Soft 240-line field aliasing
       ntscChromaBleed: 0.92,    // Heavy asymmetric I/Q horizontal smear + rightward phase lag
       chroma411: false,
       crossColor: 0.58,         // 3.58MHz subcarrier dot-crawl / luma-to-chroma aliasing
@@ -138,7 +138,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 640,
       bayerAliasing: 0.92,      // Very crude early 1/4" CCD point sampling + Bayer zippering
-      interlace: 0.15,
+      interlace: 0.07,
       ntscChromaBleed: 0.24,
       chroma411: false,
       crossColor: 0.0,
@@ -173,7 +173,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 512,
       bayerAliasing: 0.60,
-      interlace: 0.92,          // Harsh single-field security capture aliasing
+      interlace: 0.42,          // Visible but restrained field aliasing
       ntscChromaBleed: 0.68,
       chroma411: false,
       crossColor: 0.45,
@@ -211,7 +211,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 576,
       bayerAliasing: 0.48,      // Crisp spatial stair-stepping (monochrome IR CCD)
-      interlace: 0.82,          // 480i interlaced scanlines & temporal motion combing
+      interlace: 0.36,          // 480i interlaced scanlines & temporal motion combing
       ntscChromaBleed: 0.0,     // Pure monochrome luminance signal
       chroma411: false,
       crossColor: 0.0,
@@ -249,7 +249,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 640,
       bayerAliasing: 0.52,
-      interlace: 0.82,          // Interlaced Handycam NightShot field structure
+      interlace: 0.36,          // Interlaced Handycam NightShot field structure
       ntscChromaBleed: 0.38,
       chroma411: true,
       crossColor: 0.0,
@@ -331,7 +331,7 @@ export const CAMERA_PRESETS = {
     params: {
       width: 480,               // Soft ~380-400 TVL consumer RCA Hi8 + Betacam SP transfer
       bayerAliasing: 0.28,
-      interlace: 0.88,          // Heavy 29.97i analog Hi8 combing
+      interlace: 0.40,          // Light 29.97i analog Hi8 combing
       ntscChromaBleed: 0.96,    // Heavy consumer Hi8 asymmetric YIQ smear & rightward lag
       chroma411: false,
       crossColor: 0.48,

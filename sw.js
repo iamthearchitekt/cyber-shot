@@ -4,7 +4,7 @@
  * Cyber-shot launches offline on iOS & Android Home Screen with zero signal.
  */
 
-const CACHE_NAME = 'cybershot-pwa-v1-1-4';
+const CACHE_NAME = 'cybershot-pwa-v1-1-5';
 const CORE_ASSETS = [
   './',
   './index.html',

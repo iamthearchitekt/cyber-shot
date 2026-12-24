@@ -46,19 +46,40 @@ for (let i = 0; i <= LIN_LUT_SIZE; i++) {
   LIN_TO_SRGB[i] = clampByte(Math.round(s * 255));
 }
 
-function linToByte(l) {
+// Same table normalized to 0..1, so hot loops skip a divide per channel
+const LIN_TO_UNIT = new Float64Array(LIN_LUT_SIZE + 1);
+for (let i = 0; i <= LIN_LUT_SIZE; i++) LIN_TO_UNIT[i] = LIN_TO_SRGB[i] / 255;
+
+function linToUnit(l) {
   if (l <= 0) return 0;
-  if (l >= 1) return 255;
-  return LIN_TO_SRGB[(l * LIN_LUT_SIZE + 0.5) | 0];
+  if (l >= 1) return 1;
+  return LIN_TO_UNIT[(l * LIN_LUT_SIZE + 0.5) | 0];
 }
 
 // Fast deterministic PRNG
-let rngState = 0x5f3759df;
+// (state lives in a typed array: a plain module variable gets heap-boxed on every call)
+const rng = new Int32Array([0x5f3759df]);
 function fastRand() {
-  rngState = (rngState + 0x6d2b79f5) | 0;
-  let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+  const state = (rng[0] + 0x6d2b79f5) | 0;
+  rng[0] = state;
+  let t = Math.imul(state ^ (state >>> 15), 1 | state);
   t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// Prebuilt triangular noise (rand + rand - 1) for live video. Rolling fresh random numbers for
+// every pixel was the single biggest cost per frame. Each scanline starts at a random offset,
+// so no repeating pattern shows. Stills still use the full generator.
+const NOISE_MASK = (1 << 18) - 1;
+let noiseTable = null;
+function getNoiseTable() {
+  if (!noiseTable) {
+    const saved = rng[0];
+    noiseTable = new Float32Array(NOISE_MASK + 1);
+    for (let i = 0; i <= NOISE_MASK; i++) noiseTable[i] = fastRand() + fastRand() - 1;
+    rng[0] = saved;
+  }
+  return noiseTable;
 }
 
 const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -129,6 +150,117 @@ export class DigicamFilterEngine {
     this.prevFrameB = null;
     this.prevW = 0;
     this.prevH = 0;
+
+    // Working buffers and geometry tables are reused between frames. Allocating them
+    // per frame made the garbage collector stall the live camera.
+    this._pool = new Map();
+    this._lens = null;
+    this._light = null;
+    this._outImg = null;
+  }
+
+  /** Reusable scratch buffer. Contents are whatever the last frame left behind. */
+  _buf(name, length, Type = Float32Array) {
+    let b = this._pool.get(name);
+    if (!b || b.length !== length) {
+      b = new Type(length);
+      this._pool.set(name, b);
+    }
+    return b;
+  }
+
+  /** Drop large buffers after a big still so phones don't hold on to the memory. */
+  _releaseBuffers() {
+    this._pool.clear();
+    this._lens = null;
+    this._light = null;
+    this._outImg = null;
+  }
+
+  /** Per-pixel source lookups for barrel distortion + lateral CA; rebuilt only when geometry changes. */
+  _getLensMap(w, h, bufW, bufH, barrel, hardPoint) {
+    const key = `${w}|${h}|${bufW}|${bufH}|${barrel}|${hardPoint}`;
+    if (this._lens && this._lens.key === key) return this._lens;
+
+    const n = w * h;
+    const iR = new Int32Array(n);
+    const iG = new Int32Array(n);
+    const iB = new Int32Array(n);
+    const fX = hardPoint ? null : new Float64Array(n);
+    const fY = hardPoint ? null : new Float64Array(n);
+
+    const k1 = barrel * 0.11; // Realistic 6.1mm - 3.6mm radial bow
+    const barrelScale = 1 / (1 + k1 * 0.72); // Slight scale-in so corners stay filled
+    const caRad = barrel * 0.0085; // Subtle real glass lateral CA tied to lens distortion
+    const cx = (w - 1) * 0.5;
+    const cy = (h - 1) * 0.5;
+    const invCx = 1 / cx;
+    const invCy = 1 / cy;
+    const maxX = bufW - 1;
+    const maxY = bufH - 1;
+    const pick = (px, py) =>
+      Math.max(0, Math.min(maxY, py | 0)) * bufW + Math.max(0, Math.min(maxX, px | 0));
+
+    for (let y = 0, i = 0; y < h; y++) {
+      const ny = (y - cy) * invCy;
+      const ny2 = ny * ny;
+      for (let x = 0; x < w; x++, i++) {
+        const nx = (x - cx) * invCx;
+        const r2 = nx * nx + ny2;
+        const warp = (1 + k1 * r2) * barrelScale;
+        // Red & Blue sample slightly different radial magnification (real chromatic aberration)
+        const warpR = warp * (1 + caRad * r2);
+        const warpB = warp * (1 - caRad * r2);
+
+        const gx = (nx * warp * 0.5 + 0.5) * maxX;
+        const gy = (ny * warp * 0.5 + 0.5) * maxY;
+        iR[i] = pick((nx * warpR * 0.5 + 0.5) * maxX, (ny * warpR * 0.5 + 0.5) * maxY) << 2;
+        iB[i] = (pick((nx * warpB * 0.5 + 0.5) * maxX, (ny * warpB * 0.5 + 0.5) * maxY) << 2) + 2;
+
+        if (hardPoint) {
+          iG[i] = (pick(gx, gy) << 2) + 1;
+        } else {
+          const gxi = Math.max(0, Math.min(bufW - 2, gx | 0));
+          const gyi = Math.max(0, Math.min(bufH - 2, gy | 0));
+          iG[i] = ((gyi * bufW + gxi) << 2) + 1;
+          fX[i] = gx - gxi;
+          fY[i] = gy - gyi;
+        }
+      }
+    }
+    this._lens = { key, iR, iG, iB, fX, fY };
+    return this._lens;
+  }
+
+  /** Per-pixel lens falloff + IR torch + flash gain; rebuilt only when those settings change. */
+  _getLightMap(w, h, falloff, irTorch, flashStr, clipKnee) {
+    const key = `${w}|${h}|${falloff}|${irTorch}|${flashStr}|${clipKnee}`;
+    if (this._light && this._light.key === key) return this._light.gain;
+
+    const gain = new Float64Array(w * h);
+    const cx = (w - 1) * 0.5;
+    const cy = (h - 1) * 0.5;
+    const invCx = 1 / cx;
+    const invCy = 1 / cy;
+    for (let y = 0, i = 0; y < h; y++) {
+      const ny = (y - cy) * invCy;
+      const ny2 = ny * ny;
+      for (let x = 0; x < w; x++, i++) {
+        const nx = (x - cx) * invCx;
+        const r2 = nx * nx + ny2;
+        // Natural optical cos^4 lens light falloff (+ optional IR/flashlight center beam)
+        let expMul = 1.0 / (1.0 + r2 * falloff * 0.45);
+        if (irTorch > 0.01) {
+          const irBeam = Math.exp(-r2 * 1.65) * irTorch * 1.18;
+          const darkEdge = Math.max(0.22, 1.0 - r2 * irTorch * 0.38);
+          expMul = (expMul + irBeam) * darkEdge;
+        }
+        if (flashStr > 0.01) expMul += Math.exp(-r2 * 1.4) * flashStr * 0.65;
+        gain[i] = expMul * clipKnee;
+      }
+    }
+    this._light = { key, gain };
+    return gain;
   }
 
   resetTemporalState() {
@@ -177,7 +309,7 @@ export class DigicamFilterEngine {
 
     // Seed PRNG deterministically per video frame so tape noise & TBC wander move organically
     if (isVideo) {
-      rngState = (0x5f3759df ^ Math.imul(frameIndex + 1, 0x9e3779b1)) | 0;
+      rng[0] = (0x5f3759df ^ Math.imul(frameIndex + 1, 0x9e3779b1)) | 0;
     }
 
     const srcW = source.videoWidth || source.naturalWidth || source.width;
@@ -224,85 +356,36 @@ export class DigicamFilterEngine {
     const totalPx = w * h;
 
     // Linear-light working buffers (R, G, B in [0..~2.0])
-    const linR = new Float32Array(totalPx);
-    const linG = new Float32Array(totalPx);
-    const linB = new Float32Array(totalPx);
+    const linR = this._buf('linR', totalPx);
+    const linG = this._buf('linG', totalPx);
+    const linB = this._buf('linB', totalPx);
 
     // Step 2: Optical Barrel Distortion + Point-Sampled Sensor Capture (with lateral CA)
-    const k1 = params.barrelDistortion * 0.11; // Realistic 6.1mm - 3.6mm radial bow
-    const barrelScale = 1 / (1 + k1 * 0.72);   // Slight scale-in so corners stay filled
-    const caRad = params.barrelDistortion * 0.0085; // Subtle real glass lateral CA tied to lens distortion
-    const cx = (w - 1) * 0.5;
-    const cy = (h - 1) * 0.5;
-    const invCx = 1 / cx;
-    const invCy = 1 / cy;
-
     // For point sampling (real spatial aliasing) vs mild box sampling
     const hardPoint = params.bayerAliasing > 0.35;
+    const { iR, iG, iB, fX, fY } = this._getLensMap(w, h, bufW, bufH, params.barrelDistortion, hardPoint);
 
-    for (let y = 0; y < h; y++) {
-      const ny = (y - cy) * invCy;
-      const ny2 = ny * ny;
-      const rowOff = y * w;
-
-      for (let x = 0; x < w; x++) {
-        const nx = (x - cx) * invCx;
-        const r2 = nx * nx + ny2;
-        const warp = (1 + k1 * r2) * barrelScale;
-
-        // Red & Blue sample slightly different radial magnification (real chromatic aberration)
-        const warpR = warp * (1 + caRad * r2);
-        const warpB = warp * (1 - caRad * r2);
-
-        const gx = ((nx * warp * 0.5 + 0.5) * (bufW - 1));
-        const gy = ((ny * warp * 0.5 + 0.5) * (bufH - 1));
-        const rx = ((nx * warpR * 0.5 + 0.5) * (bufW - 1));
-        const ry = ((ny * warpR * 0.5 + 0.5) * (bufH - 1));
-        const bx = ((nx * warpB * 0.5 + 0.5) * (bufW - 1));
-        const by = ((ny * warpB * 0.5 + 0.5) * (bufH - 1));
-
-        const idx = rowOff + x;
-
-        if (hardPoint) {
-          // Nearest-neighbor point sampling -> authentic sensor spatial aliasing!
-          const gxi = Math.max(0, Math.min(bufW - 1, gx | 0));
-          const gyi = Math.max(0, Math.min(bufH - 1, gy | 0));
-          const rxi = Math.max(0, Math.min(bufW - 1, rx | 0));
-          const ryi = Math.max(0, Math.min(bufH - 1, ry | 0));
-          const bxi = Math.max(0, Math.min(bufW - 1, bx | 0));
-          const byi = Math.max(0, Math.min(bufH - 1, by | 0));
-
-          linR[idx] = SRGB_TO_LIN[rawPixels[((ryi * bufW + rxi) << 2)]];
-          linG[idx] = SRGB_TO_LIN[rawPixels[((gyi * bufW + gxi) << 2) + 1]];
-          linB[idx] = SRGB_TO_LIN[rawPixels[((byi * bufW + bxi) << 2) + 2]];
-        } else {
-          // Bilinear sample for softer analog lens modes
-          const gxi = Math.max(0, Math.min(bufW - 2, gx | 0));
-          const gyi = Math.max(0, Math.min(bufH - 2, gy | 0));
-          const fx = gx - gxi;
-          const fy = gy - gyi;
-          const i00 = (gyi * bufW + gxi) << 2;
-          const i10 = i00 + 4;
-          const i01 = i00 + (bufW << 2);
-          const i11 = i01 + 4;
-          const w00 = (1 - fx) * (1 - fy);
-          const w10 = fx * (1 - fy);
-          const w01 = (1 - fx) * fy;
-          const w11 = fx * fy;
-
-          const rxi = Math.max(0, Math.min(bufW - 1, rx | 0));
-          const ryi = Math.max(0, Math.min(bufH - 1, ry | 0));
-          const bxi = Math.max(0, Math.min(bufW - 1, bx | 0));
-          const byi = Math.max(0, Math.min(bufH - 1, by | 0));
-
-          linR[idx] = SRGB_TO_LIN[rawPixels[((ryi * bufW + rxi) << 2)]];
-          linG[idx] =
-            SRGB_TO_LIN[rawPixels[i00 + 1]] * w00 +
-            SRGB_TO_LIN[rawPixels[i10 + 1]] * w10 +
-            SRGB_TO_LIN[rawPixels[i01 + 1]] * w01 +
-            SRGB_TO_LIN[rawPixels[i11 + 1]] * w11;
-          linB[idx] = SRGB_TO_LIN[rawPixels[((byi * bufW + bxi) << 2) + 2]];
-        }
+    if (hardPoint) {
+      // Nearest-neighbor point sampling -> authentic sensor spatial aliasing!
+      for (let i = 0; i < totalPx; i++) {
+        linR[i] = SRGB_TO_LIN[rawPixels[iR[i]]];
+        linG[i] = SRGB_TO_LIN[rawPixels[iG[i]]];
+        linB[i] = SRGB_TO_LIN[rawPixels[iB[i]]];
+      }
+    } else {
+      // Bilinear sample for softer analog lens modes
+      const stride = bufW << 2;
+      for (let i = 0; i < totalPx; i++) {
+        const fx = fX[i];
+        const fy = fY[i];
+        const g = iG[i];
+        linR[i] = SRGB_TO_LIN[rawPixels[iR[i]]];
+        linG[i] =
+          SRGB_TO_LIN[rawPixels[g]] * ((1 - fx) * (1 - fy)) +
+          SRGB_TO_LIN[rawPixels[g + 4]] * (fx * (1 - fy)) +
+          SRGB_TO_LIN[rawPixels[g + stride]] * ((1 - fx) * fy) +
+          SRGB_TO_LIN[rawPixels[g + stride + 4]] * (fx * fy);
+        linB[i] = SRGB_TO_LIN[rawPixels[iB[i]]];
       }
     }
 
@@ -311,7 +394,7 @@ export class DigicamFilterEngine {
     const colorMode = params.colorMode || 'color';
     const bayerAmt = (colorMode === 'bw' || colorMode === 'film16mm') ? 0 : params.bayerAliasing;
     if (bayerAmt > 0.05) {
-      const cfa = new Float32Array(totalPx);
+      const cfa = this._buf('cfa', totalPx);
       // Sample RGGB mosaic
       for (let y = 0; y < h; y++) {
         const yOdd = y & 1;
@@ -388,16 +471,24 @@ export class DigicamFilterEngine {
 
       // Normalize & add faint sharp column smear (characteristic pink/white/cyan CCD streak)
       const smearGain = (smearAmt * 0.95) / h;
+      let anySmear = false;
       for (let x = 0; x < w; x++) {
         const sr = Math.min(0.32, colExcessR[x] * smearGain);
         const sg = Math.min(0.28, colExcessG[x] * smearGain);
         const sb = Math.min(0.34, colExcessB[x] * smearGain);
-        if (sr + sg + sb > 0.002) {
-          for (let y = 0; y < h; y++) {
-            const i = y * w + x;
-            linR[i] += sr;
-            linG[i] += sg;
-            linB[i] += sb;
+        const on = sr + sg + sb > 0.002;
+        colExcessR[x] = on ? sr : 0;
+        colExcessG[x] = on ? sg : 0;
+        colExcessB[x] = on ? sb : 0;
+        if (on) anySmear = true;
+      }
+      if (anySmear) {
+        // Row by row, so memory is walked in order
+        for (let y = 0, i = 0; y < h; y++) {
+          for (let x = 0; x < w; x++, i++) {
+            linR[i] += colExcessR[x];
+            linG[i] += colExcessG[x];
+            linB[i] += colExcessB[x];
           }
         }
       }
@@ -415,13 +506,19 @@ export class DigicamFilterEngine {
     const shadowLift = params.shadowLift;
     const noiseAmp = params.sensorNoise * 0.055;
 
+    const noise = isVideo ? getNoiseTable() : null;
+    let np = isVideo ? (fastRand() * NOISE_MASK) | 0 : 0; // read position in the noise table
+
     // Precompute coarse 2x2 silver-halide grain clump map for authentic 16mm Double-X 7222 / 35mm blowup
     const cw = (w + 1) >> 1;
     const ch = (h + 1) >> 1;
-    const filmClump = new Float32Array(cw * ch);
+    const filmClump = this._buf('filmClump', cw * ch);
     if (filmGrain > 0.02) {
       for (let i = 0; i < filmClump.length; i++) {
-        filmClump[i] = (fastRand() + fastRand() + fastRand() - 1.5) * filmGrain * 0.095;
+        const n = noise
+          ? noise[np++ & NOISE_MASK] + noise[np++ & NOISE_MASK] * Math.SQRT1_2
+          : fastRand() + fastRand() + fastRand() - 1.5;
+        filmClump[i] = n * filmGrain * 0.095;
       }
     }
 
@@ -439,51 +536,45 @@ export class DigicamFilterEngine {
     const mBB = 1.0 - cri * 0.24;
 
     // Coarse 2x2 shadow chroma readout noise (only for color sensors)
-    const cNoiseR = new Float32Array(cw * ch);
-    const cNoiseB = new Float32Array(cw * ch);
+    const cNoiseR = this._buf('cNoiseR', cw * ch);
+    const cNoiseB = this._buf('cNoiseB', cw * ch);
     if (noiseAmp > 0.002 && colorMode === 'color') {
       for (let i = 0; i < cNoiseR.length; i++) {
-        cNoiseR[i] = (fastRand() + fastRand() - 1) * noiseAmp * 1.15;
-        cNoiseB[i] = (fastRand() + fastRand() - 1) * noiseAmp * 1.35;
+        cNoiseR[i] = (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * noiseAmp * 1.15;
+        cNoiseB[i] = (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * noiseAmp * 1.35;
       }
     }
 
     // Output sRGB float arrays [0..255] for signal DSP stages
-    const bufR = new Float32Array(totalPx);
-    const bufG = new Float32Array(totalPx);
-    const bufB = new Float32Array(totalPx);
+    const bufR = this._buf('bufR', totalPx);
+    const bufG = this._buf('bufG', totalPx);
+    const bufB = this._buf('bufB', totalPx);
+
+    const gain = this._getLightMap(w, h, falloff, irTorch, flashStr, clipKnee);
 
     for (let y = 0; y < h; y++) {
-      const ny = (y - cy) * invCy;
-      const ny2 = ny * ny;
       const row = y * w;
       const cRow = (y >> 1) * cw;
+      if (noise) np = (fastRand() * NOISE_MASK) | 0;
 
       for (let x = 0; x < w; x++) {
-        const nx = (x - cx) * invCx;
-        const r2 = nx * nx + ny2;
         const i = row + x;
+        const lightGain = gain[i];
 
         let r = linR[i];
         let g = linG[i];
         let b = linB[i];
 
-        // Natural optical cos^4 lens light falloff (+ optional IR/flashlight center beam)
-        let expMul = 1.0 / (1.0 + r2 * falloff * 0.45);
-        if (irTorch > 0.01) {
-          const irBeam = Math.exp(-r2 * 1.65) * irTorch * 1.18;
-          const darkEdge = Math.max(0.22, 1.0 - r2 * irTorch * 0.38);
-          expMul = (expMul + irBeam) * darkEdge;
-        }
         if (flashStr > 0.01) {
-          const flashPop = Math.exp(-r2 * 1.4) * flashStr * 0.65;
-          expMul += flashPop;
-          b += flashPop * 0.04;
+          // Slight cool tint from the flash tube
+          const nx = (x - (w - 1) * 0.5) / ((w - 1) * 0.5);
+          const ny = (y - (h - 1) * 0.5) / ((h - 1) * 0.5);
+          b += Math.exp(-(nx * nx + ny * ny) * 1.4) * flashStr * 0.65 * 0.04;
         }
 
-        r *= expMul * clipKnee;
-        g *= expMul * clipKnee;
-        b *= expMul * clipKnee;
+        r *= lightGain;
+        g *= lightGain;
+        b *= lightGain;
 
         let sr, sg, sb;
 
@@ -492,7 +583,7 @@ export class DigicamFilterEngine {
           // Rich toe/shoulder soft highlight rolloff (Reinhard-like silver shoulder, NOT digital hard clip!)
           const panLin = 0.30 * r + 0.59 * g + 0.11 * b;
           const rolled = panLin / (1.0 + panLin * 0.22); // Gentle film highlight shoulder
-          let v = linToByte(clamp01(rolled * 1.16)) / 255;
+          let v = linToUnit(clamp01(rolled * 1.16));
 
           // Classic Eastman Double-X punchy S-curve (crushed toe + luminous mid-highs)
           const centered = (v - 0.48) * contrast + 0.48;
@@ -504,7 +595,7 @@ export class DigicamFilterEngine {
           if (filmGrain > 0.02) {
             const midWeight = 0.28 + 3.1 * v * (1 - v);
             const clump = filmClump[cRow + (x >> 1)];
-            const fine = (fastRand() + fastRand() - 1) * filmGrain * 0.075;
+            const fine = (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * filmGrain * 0.075;
             v = clamp01(v + (clump + fine) * midWeight);
           }
 
@@ -515,12 +606,12 @@ export class DigicamFilterEngine {
         } else if (colorMode === 'nightshot') {
           // Sony 0-Lux 850nm Near-IR Sensitivity: heavily red-weighted
           const irLin = clamp01(0.66 * r + 0.25 * g + 0.09 * b);
-          let irSrgb = linToByte(irLin) / 255;
+          let irSrgb = linToUnit(irLin);
           irSrgb = clamp01((irSrgb - 0.5) * contrast + 0.5);
 
           if (noiseAmp > 0.002) {
             const swt = 1.38 - irSrgb * 0.68;
-            const n = (fastRand() + fastRand() - 1) * noiseAmp * 1.35 * swt;
+            const n = (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * noiseAmp * 1.35 * swt;
             irSrgb = clamp01(irSrgb + n);
           }
 
@@ -535,7 +626,7 @@ export class DigicamFilterEngine {
           const monoLin = irTorch > 0.1
             ? clamp01(0.62 * r + 0.28 * g + 0.10 * b)
             : clamp01(0.36 * r + 0.56 * g + 0.08 * b);
-          let mono = linToByte(monoLin) / 255;
+          let mono = linToUnit(monoLin);
           mono = clamp01((mono - 0.5) * contrast + 0.5);
 
           const darkFactor = Math.max(0, 1 - mono * 2.6);
@@ -543,7 +634,7 @@ export class DigicamFilterEngine {
 
           if (noiseAmp > 0.002) {
             const swt = 1.40 - mono * 0.72;
-            const n = (fastRand() + fastRand() - 1) * noiseAmp * 1.35 * swt;
+            const n = (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * noiseAmp * 1.35 * swt;
             mono = clamp01(mono + n);
           }
 
@@ -560,9 +651,9 @@ export class DigicamFilterEngine {
           g = clamp01(fg);
           b = clamp01(fb);
 
-          sr = linToByte(r) / 255;
-          sg = linToByte(g) / 255;
-          sb = linToByte(b) / 255;
+          sr = linToUnit(r);
+          sg = linToUnit(g);
+          sb = linToUnit(b);
 
           sr = (sr - 0.5) * contrast + 0.5;
           sg = (sg - 0.5) * contrast + 0.5;
@@ -599,7 +690,7 @@ export class DigicamFilterEngine {
 
           if (noiseAmp > 0.002) {
             const swt = 1.25 - clamp01(luma0) * 0.75;
-            const ln = (fastRand() + fastRand() - 1) * noiseAmp * 0.75 * swt;
+            const ln = (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * noiseAmp * 0.75 * swt;
             const ci = cRow + (x >> 1);
             sr += ln + cNoiseR[ci] * swt;
             sg += ln - (cNoiseR[ci] + cNoiseB[ci]) * 0.28 * swt;
@@ -609,7 +700,7 @@ export class DigicamFilterEngine {
           // Optional 35mm theatrical blowup print grain overlay (Blair Witch RCA Hi8)
           if (filmGrain > 0.02) {
             const midW = 0.3 + 2.6 * clamp01(luma0) * (1 - clamp01(luma0));
-            const fgN = (filmClump[cRow + (x >> 1)] + (fastRand() - 0.5) * filmGrain * 0.05) * midW;
+            const fgN = (filmClump[cRow + (x >> 1)] + (noise ? noise[np++ & NOISE_MASK] * Math.SQRT1_2 : fastRand() - 0.5) * filmGrain * 0.05) * midW;
             sr += fgN;
             sg += fgN;
             sb += fgN;
@@ -641,20 +732,27 @@ export class DigicamFilterEngine {
     const hasPrevFrame = isVideo && this.prevFrameR && this.prevW === w && this.prevH === h;
 
     // Snapshot clean current frame before field blending (saved for next frame's odd field)
+    // Two sets of history buffers alternate, so nothing is allocated per frame.
+    // Presets that use neither interlacing nor ghosting skip the copy.
     let nextPrevR = null;
     let nextPrevG = null;
     let nextPrevB = null;
-    if (isVideo) {
-      nextPrevR = new Float32Array(bufR);
-      nextPrevG = new Float32Array(bufG);
-      nextPrevB = new Float32Array(bufB);
+    if (isVideo && (interlace > 0.05 || params.shutterGhost > 0.02)) {
+      const slot = this.prevFrameR && this.prevFrameR === this._pool.get('histR0') ? 1 : 0;
+      nextPrevR = this._buf(`histR${slot}`, totalPx);
+      nextPrevG = this._buf(`histG${slot}`, totalPx);
+      nextPrevB = this._buf(`histB${slot}`, totalPx);
+      nextPrevR.set(bufR);
+      nextPrevG.set(bufG);
+      nextPrevB.set(bufB);
     }
 
     if (interlace > 0.05) {
       const combShift = interlace > 0.5 ? 1 : 0;
-      const srcOddR = hasPrevFrame ? this.prevFrameR : new Float32Array(bufR);
-      const srcOddG = hasPrevFrame ? this.prevFrameG : new Float32Array(bufG);
-      const srcOddB = hasPrevFrame ? this.prevFrameB : new Float32Array(bufB);
+      // Without a previous frame only even lines are read and only odd lines written, so no copy is needed
+      const srcOddR = hasPrevFrame ? this.prevFrameR : bufR;
+      const srcOddG = hasPrevFrame ? this.prevFrameG : bufG;
+      const srcOddB = hasPrevFrame ? this.prevFrameB : bufB;
 
       for (let y = 1; y < h - 1; y += 2) {
         const row = y * w;
@@ -693,9 +791,9 @@ export class DigicamFilterEngine {
     }
 
     // Step 7: True NTSC YIQ Signal Processor (Luma Peaking + 4:1:1 / Analog Chroma Bleed + Cross-Color + Tape Streaks)
-    const Y = new Float32Array(totalPx);
-    const I = new Float32Array(totalPx);
-    const Q = new Float32Array(totalPx);
+    const Y = this._buf('Y', totalPx);
+    const I = this._buf('I', totalPx);
+    const Q = this._buf('Q', totalPx);
 
     for (let i = 0; i < totalPx; i++) {
       const r = bufR[i];
@@ -709,7 +807,8 @@ export class DigicamFilterEngine {
     // 7a. Sony-style Y-channel Luma Peaking/Coring DSP (authentic dark/light edge overshoot halos)
     const peaking = params.lumaPeaking;
     if (peaking > 0.04) {
-      const Ysrc = new Float32Array(Y);
+      const Ysrc = this._buf('Ysrc', totalPx);
+      Ysrc.set(Y);
       const gainH = peaking * 1.15;
       const gainV = peaking * 0.55;
       const coring = 6.5; // Ignores tiny noise, aggressively rings real edges
@@ -764,47 +863,31 @@ export class DigicamFilterEngine {
       const radI = Math.max(1, Math.round(bleed * 4));
       const radQ = Math.max(2, Math.round(bleed * 7));
       const chromaDelay = Math.round(bleed * 2.2); // Rightward analog chroma lag
-      const Isrc = new Float32Array(I);
-      const Qsrc = new Float32Array(Q);
+      const Isrc = this._buf('Isrc', totalPx);
+      Isrc.set(I);
+      const Qsrc = this._buf('Qsrc', totalPx);
+      Qsrc.set(Q);
 
-      for (let y = 0; y < h; y++) {
-        const row = y * w;
-        for (let x = 0; x < w; x++) {
-          const cxPos = Math.max(0, x - chromaDelay);
-          let sI = 0, cI = 0;
-          for (let k = -radI; k <= radI; k++) {
-            const sx = Math.max(0, Math.min(w - 1, cxPos + k));
-            sI += Isrc[row + sx];
-            cI++;
-          }
-          let sQ = 0, cQ = 0;
-          for (let k = -radQ; k <= radQ; k++) {
-            const sx = Math.max(0, Math.min(w - 1, cxPos + k));
-            sQ += Qsrc[row + sx];
-            cQ++;
-          }
-          I[row + x] = sI / cI;
-          Q[row + x] = sQ / cQ;
-        }
-      }
+      this._laggedBoxBlur(Isrc, I, w, h, radI, chromaDelay);
+      this._laggedBoxBlur(Qsrc, Q, w, h, radQ, chromaDelay);
     }
 
     // 7c. Subtle NTSC 3.58MHz Composite Cross-Color Aliasing (dot-crawl phase flips each frame!)
     const crossColor = params.crossColor || 0;
     if (crossColor > 0.04) {
-      const framePhase = (frameIndex & 1) * Math.PI;
+      const framePhase = frameIndex & 1;
+      const carrier = this._getSubcarrierTables(w);
       for (let y = 0; y < h; y++) {
         const row = y * w;
-        const linePhase = (y & 1) * Math.PI + framePhase;
+        const { cos, sin } = carrier[(y & 1) + framePhase];
         for (let x = 2; x < w - 2; x++) {
           const i = row + x;
           // High-frequency horizontal luma energy near subcarrier frequency
           const hf = Y[i] - 0.5 * (Y[i - 2] + Y[i + 2]);
           if (Math.abs(hf) > 16) {
-            const phase = x * 1.5707963 + linePhase; // ~4 pixels per subcarrier cycle
             const mod = hf * crossColor * 0.26;
-            I[i] += mod * Math.cos(phase);
-            Q[i] += mod * Math.sin(phase);
+            I[i] += mod * cos[x];
+            Q[i] += mod * sin[x];
           }
         }
       }
@@ -817,17 +900,18 @@ export class DigicamFilterEngine {
       const chromaStr = (colorMode === 'bw' || colorMode === 'film16mm') ? 0 : colorMode === 'nightshot' ? tapeStreaks * 3 : tapeStreaks * 14;
       for (let y = 0; y < h; y++) {
         const row = y * w;
+        if (noise) np = (fastRand() * NOISE_MASK) | 0;
         let streakY = 0;
         let streakI = 0;
         let streakQ = 0;
         for (let x = 0; x < w; x++) {
           // 1st-order AR filter along scanline -> realistic 3-6px horizontal magnetic streaks
-          streakY = streakY * 0.72 + (fastRand() + fastRand() - 1) * lumaStr;
+          streakY = streakY * 0.72 + (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * lumaStr;
           const i = row + x;
           Y[i] += streakY;
           if (chromaStr > 0) {
-            streakI = streakI * 0.84 + (fastRand() + fastRand() - 1) * chromaStr;
-            streakQ = streakQ * 0.86 + (fastRand() + fastRand() - 1) * chromaStr;
+            streakI = streakI * 0.84 + (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * chromaStr;
+            streakQ = streakQ * 0.86 + (noise ? noise[np++ & NOISE_MASK] : fastRand() + fastRand() - 1) * chromaStr;
             I[i] += streakI;
             Q[i] += streakQ;
           }
@@ -836,7 +920,10 @@ export class DigicamFilterEngine {
     }
 
     // Step 8: Reconstruct RGB from YIQ + Optional Subtle TBC Scanline Wander & Bottom Head-Switch
-    const outImg = this.workCtx.createImageData(w, h);
+    if (!this._outImg || this._outImg.width !== w || this._outImg.height !== h) {
+      this._outImg = this.workCtx.createImageData(w, h);
+    }
+    const outImg = this._outImg;
     const out = outImg.data;
 
     const tbc = params.tbcJitter || 0;
@@ -857,8 +944,7 @@ export class DigicamFilterEngine {
       }
 
       for (let x = 0; x < w; x++) {
-        const sx = Math.max(0, Math.min(w - 1, x + lineShift));
-        const si = row + sx;
+        const si = lineShift === 0 ? row + x : row + Math.max(0, Math.min(w - 1, x + lineShift));
         const di = (row + x) << 2;
 
         const yv = Y[si];
@@ -884,7 +970,47 @@ export class DigicamFilterEngine {
       this._drawTimestamp(this.workCtx, w, h, dateText);
     }
 
+    if (!isVideo && totalPx > 640 * 640) this._releaseBuffers();
+
     return this.workCanvas;
+  }
+
+  /** Horizontal box blur with a rightward lag, edges clamped. Cost doesn't grow with radius. */
+  _laggedBoxBlur(src, dst, w, h, radius, lag) {
+    const count = radius * 2 + 1;
+    const last = w - 1;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let sum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        sum += src[row + (k < 0 ? 0 : k > last ? last : k)];
+      }
+      const start = sum / count;
+      for (let x = 0; x <= lag && x < w; x++) dst[row + x] = start;
+      for (let x = lag + 1; x < w; x++) {
+        const c = x - lag;
+        const add = c + radius;
+        const drop = c - radius - 1;
+        sum += src[row + (add > last ? last : add)] - src[row + (drop < 0 ? 0 : drop)];
+        dst[row + x] = sum / count;
+      }
+    }
+  }
+
+  /** cos/sin of the 3.58MHz carrier (~4 pixels per cycle) for each possible line + frame phase. */
+  _getSubcarrierTables(w) {
+    if (this._carrier && this._carrier[0].cos.length === w) return this._carrier;
+    this._carrier = [0, 1, 2].map((halfTurns) => {
+      const cos = new Float64Array(w);
+      const sin = new Float64Array(w);
+      for (let x = 0; x < w; x++) {
+        const phase = x * 1.5707963 + halfTurns * Math.PI;
+        cos[x] = Math.cos(phase);
+        sin[x] = Math.sin(phase);
+      }
+      return { cos, sin };
+    });
+    return this._carrier;
   }
 
   _applyOpticalVeilingGlare(ctx, w, h, strength) {

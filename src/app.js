@@ -59,6 +59,50 @@ function pickBestRecordingMime() {
   return { mimeType: '', ext: 'webm' };
 }
 
+// Live camera cadence and preview size. If a phone can't keep up at 640px, the preview
+// steps down; saved photos always render at full resolution.
+const CAM_FPS = 30;
+const LIVE_PREVIEW_STEPS = [640, 560, 480];
+const LIVE_FRAME_BUDGET_MS = 30;
+
+/**
+ * Says when a <video> has a new frame worth rendering. A fixed timer drifts against the
+ * video's own clock, repeating some frames and skipping others, which looks like jitter.
+ */
+class FrameGate {
+  constructor(video) {
+    this.video = video;
+    this.fresh = false;
+    this.lastEvent = -Infinity;
+    this.lastRender = -Infinity;
+    this.cbId = null;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const onFrame = () => {
+        this.fresh = true;
+        this.lastEvent = performance.now();
+        this.cbId = video.requestVideoFrameCallback(onFrame);
+      };
+      this.cbId = video.requestVideoFrameCallback(onFrame);
+    }
+  }
+
+  take() {
+    const now = performance.now();
+    const since = now - this.lastRender;
+    // Some browsers don't report frames for a hidden <video>; fall back to a timer there
+    const reporting = now - this.lastEvent < 250;
+    if (reporting ? !this.fresh || since < 20 : since < 1000 / CAM_FPS - 4) return false;
+    this.fresh = false;
+    this.lastRender = now;
+    return true;
+  }
+
+  stop() {
+    if (this.cbId !== null) this.video.cancelVideoFrameCallback?.(this.cbId);
+    this.cbId = null;
+  }
+}
+
 class DigicamApp {
   constructor() {
     this.engine = new DigicamFilterEngine();
@@ -81,8 +125,10 @@ class DigicamApp {
     this.uploadedSource = null;
     this.uploadedOriginalUrl = null;
     this.rafId = null;
-    this.lastFrameTime = 0;
     this.uploadRenderPending = false;
+    this.liveStepIdx = 0;
+    this.liveCostAvg = 0;
+    this.liveCostSamples = 0;
 
     // Video mode state
     this.videoLoaded = false;
@@ -92,7 +138,6 @@ class DigicamApp {
     this.videoFpsIdx = 0;   // 29.97 NTSC
     this.videoAudioIdx = 0; // original audio
     this.videoRafId = null;
-    this.videoLastRenderTime = 0;
     this.videoFrameCounter = 0;
     this.isExportingVideo = false;
     this.exportCancelRequested = false;
@@ -848,6 +893,7 @@ class DigicamApp {
       const videoConstraints = {
         width: { ideal: isWide ? 1920 : 1280 },
         height: { ideal: isWide ? 1080 : 960 },
+        frameRate: { ideal: CAM_FPS },
       };
       if (this.isMobile) {
         videoConstraints.facingMode = { ideal: this.facingMode };
@@ -1082,28 +1128,49 @@ class DigicamApp {
 
   _startLiveLoop() {
     if (this.rafId) return;
-    const tick = (now) => {
+    const video = this.el.cameraVideo;
+    this.liveCostAvg = 0;
+    this.liveCostSamples = 0;
+
+    this.camFrameGate = new FrameGate(video);
+
+    const tick = () => {
       this.rafId = requestAnimationFrame(tick);
       if (this.sourceMode !== 'camera' || !this.cameraReady || this.playbackPhotoId) return;
-      if (now - this.lastFrameTime < 40) return;
-      this.lastFrameTime = now;
+      if (!this.camFrameGate.take()) return;
 
-      const rendered = this.engine.renderSensorFrame(this.el.cameraVideo, {
+      const t0 = performance.now();
+      const rendered = this.engine.renderSensorFrame(video, {
         params: this.params,
         zoom: this.zoom,
         aspectRatio: this._getActiveAspectRatio(),
         mirror: false,
         dateText: this._getCurrentDateText(),
-        previewMaxWidth: 640,
+        previewMaxWidth: LIVE_PREVIEW_STEPS[this.liveStepIdx],
         frameIndex: ++this.videoFrameCounter,
         isVideo: true,
       });
 
       if (rendered) {
         this._blitToLcd(rendered);
+        this._trackLiveCost(performance.now() - t0);
       }
     };
     this.rafId = requestAnimationFrame(tick);
+  }
+
+  /** Step the live preview down when frames keep missing the camera's cadence. */
+  _trackLiveCost(ms) {
+    this.liveCostSamples++;
+    if (this.liveCostSamples <= 10) return; // ignore JIT warm-up
+    this.liveCostAvg = this.liveCostAvg ? this.liveCostAvg * 0.9 + ms * 0.1 : ms;
+    // Never resize mid-recording: the recorder is capturing this canvas
+    if (this.isRecordingCam || this.liveCostSamples < 40) return;
+    if (this.liveCostAvg > LIVE_FRAME_BUDGET_MS && this.liveStepIdx < LIVE_PREVIEW_STEPS.length - 1) {
+      this.liveStepIdx++;
+      this.liveCostAvg = 0;
+      this.liveCostSamples = 0;
+    }
   }
 
   _stopLiveLoop() {
@@ -1111,19 +1178,23 @@ class DigicamApp {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.camFrameGate?.stop();
+    this.camFrameGate = null;
   }
 
   _startVideoPreviewLoop() {
     if (this.videoRafId) return;
-    const tick = (now) => {
+    this.liveCostAvg = 0;
+    this.liveCostSamples = 0;
+    this.videoFrameGate = new FrameGate(this.el.sourceVideo);
+    const tick = () => {
       this.videoRafId = requestAnimationFrame(tick);
       if (this.sourceMode !== 'video' || !this.videoLoaded || this.el.sourceVideo.paused || this.isExportingVideo || this.playbackPhotoId) {
         return;
       }
-      // Smooth real-time preview cadence capped at 640px long edge during playback
-      if (now - this.videoLastRenderTime < 45) return;
-      this.videoLastRenderTime = now;
+      if (!this.videoFrameGate.take()) return;
 
+      const t0 = performance.now();
       const fps = VIDEO_FPS_MODES[this.videoFpsIdx].fps;
       const frameIdx = Math.floor(this.el.sourceVideo.currentTime * fps);
       const rendered = this.engine.renderSensorFrame(this.el.sourceVideo, {
@@ -1132,12 +1203,13 @@ class DigicamApp {
         aspectRatio: this._getActiveAspectRatio(),
         mirror: false,
         dateText: this._getCurrentDateText(),
-        previewMaxWidth: 640,
+        previewMaxWidth: LIVE_PREVIEW_STEPS[this.liveStepIdx],
         frameIndex: frameIdx,
         isVideo: true,
       });
       if (rendered) {
         this._blitToLcd(rendered);
+        this._trackLiveCost(performance.now() - t0);
       }
     };
     this.videoRafId = requestAnimationFrame(tick);
@@ -1148,6 +1220,8 @@ class DigicamApp {
       cancelAnimationFrame(this.videoRafId);
       this.videoRafId = null;
     }
+    this.videoFrameGate?.stop();
+    this.videoFrameGate = null;
   }
 
   async _renderSingleVideoFrame(fastPreview = false) {
@@ -1307,9 +1381,12 @@ class DigicamApp {
       this.camMicAnalyser = analyser;
 
       const data = new Uint8Array(analyser.fftSize);
-      const tick = () => {
+      let lastVu = 0;
+      const tick = (now) => {
         if (!this.camMicAnalyser) return;
         this.camMicVuRaf = requestAnimationFrame(tick);
+        if (now - lastVu < 80) return; // the meter doesn't need to redraw every display frame
+        lastVu = now;
         if (VIDEO_AUDIO_MODES[this.camMicIdx].id === 'mute') {
           this.el.camMicVuFill.style.width = '0%';
           return;
@@ -1357,7 +1434,7 @@ class DigicamApp {
       return;
     }
 
-    const canvasStream = this.el.previewCanvas.captureStream(24);
+    const canvasStream = this.el.previewCanvas.captureStream(CAM_FPS);
     const tracks = [...canvasStream.getVideoTracks()];
     const audioMode = VIDEO_AUDIO_MODES[this.camMicIdx].id;
 
@@ -1465,7 +1542,7 @@ class DigicamApp {
       const res = await window.desktopApi.camSaveRecording({
         webmBytes: arr,
         defaultFilename,
-        fps: 24,
+        fps: CAM_FPS,
         audioMode,
         audioCrunch: this.audioCrunch,
         hasAudio: this.camRecHasAudio,
@@ -1537,6 +1614,9 @@ class DigicamApp {
     this.exportCancelRequested = false;
     this.engine.resetTemporalState();
 
+    // Export runs in real time, so use the size this phone has shown it can keep up with
+    const exportMaxWidth = this.isMobile ? LIVE_PREVIEW_STEPS[this.liveStepIdx] : null;
+
     // Render first frame so previewCanvas has exact export dimensions
     await this._seekVideoExact(vid, 0);
     const first = this.engine.renderSensorFrame(vid, {
@@ -1545,7 +1625,7 @@ class DigicamApp {
       aspectRatio: this._getActiveAspectRatio(),
       mirror: false,
       dateText: this._getCurrentDateText(),
-      previewMaxWidth: this.isMobile ? 640 : null,
+      previewMaxWidth: exportMaxWidth,
       frameIndex: 0,
       isVideo: true,
     });
@@ -1595,18 +1675,20 @@ class DigicamApp {
     const prevLoop = vid.loop;
     vid.loop = false;
     let exportRaf = null;
+    const frameGate = new FrameGate(vid);
     let frameIdx = 0;
 
     const renderTick = () => {
       if (this.exportCancelRequested || vid.ended || vid.paused) return;
       exportRaf = requestAnimationFrame(renderTick);
+      if (!frameGate.take()) return;
       const rendered = this.engine.renderSensorFrame(vid, {
         params: this.params,
         zoom: this.zoom,
         aspectRatio: this._getActiveAspectRatio(),
         mirror: false,
         dateText: this._getCurrentDateText(),
-        previewMaxWidth: this.isMobile ? 640 : null,
+        previewMaxWidth: exportMaxWidth,
         frameIndex: frameIdx++,
         isVideo: true,
       });
@@ -1644,6 +1726,7 @@ class DigicamApp {
       }
     } finally {
       if (exportRaf) cancelAnimationFrame(exportRaf);
+      frameGate.stop();
       this.isExportingVideo = false;
       this.exportCancelRequested = false;
       this.el.exportOverlay.hidden = true;
